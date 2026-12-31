@@ -32,6 +32,10 @@ final class AudioEngine: NSObject, ObservableObject {
     private var interruptionObserver: NSObjectProtocol?
     /// 连续多少次 tick 发现「显示在播但播放器停了」
     private var stallCount = 0
+    /// 上次 tick 看到的播放位置。用来识别「player 说在播、但时间不走」的假播放
+    private var lastObservedTime: Double?
+    private var progressStallCount = 0
+    private var recoveryCount = 0
 
     // MARK: - 淡入淡出
 
@@ -62,14 +66,6 @@ final class AudioEngine: NSObject, ObservableObject {
         }
     }
 
-    private func activateSession() {
-        do {
-            try AVAudioSession.sharedInstance().setActive(true)
-        } catch {
-            print("[AudioEngine] session activate error: \(error)")
-        }
-    }
-
     /// 后台被 AppIntent / Siri 唤醒时的前置动作。
     /// 冷启动路径上 `init` 里那次 setCategory 可能在没有 UI 场景时失败，
     /// 所以这里重新设一次类别再激活，返回是否真的激活成功。
@@ -77,7 +73,9 @@ final class AudioEngine: NSObject, ObservableObject {
     func prepareForBackgroundStart() -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .spokenAudio, options: [])
+            if session.category != .playback || session.mode != .spokenAudio {
+                try session.setCategory(.playback, mode: .spokenAudio, options: [])
+            }
         } catch {
             print("[AudioEngine] session category error: \(error)")
         }
@@ -99,9 +97,22 @@ final class AudioEngine: NSObject, ObservableObject {
     /// 让界面和真实情况一致，而不是假装在播。
     @discardableResult
     private func startPlayback(_ player: AVAudioPlayer) -> Bool {
+        // 必须先确认音频会话真的激活了。后台（Siri / 快捷指令）拉起时
+        // setActive 可能失败；这时 play() 仍可能返回 true，但系统不出声、
+        // 进度也不走 —— 旧写法正好制造了「界面在播、没声、定时还在跑」的假象。
+        guard prepareForBackgroundStart() else {
+            isPlaying = false
+            lastError = "没能激活音频会话，暂时播不了。请打开雅拉马喜点一下播放键重试。"
+            return false
+        }
+
+        player.enableRate = true
+        player.rate = rate
+        player.prepareToPlay()
         player.volume = 0
         if player.play() {
             fadeIn(player)
+            resetStallTracking(for: player)
             return true
         }
 
@@ -109,11 +120,93 @@ final class AudioEngine: NSObject, ObservableObject {
         player.prepareToPlay()
         if player.play() {
             fadeIn(player)
+            resetStallTracking(for: player)
             return true
         }
 
         isPlaying = false
         lastError = "音频没能开始播放（后台启动时偶发）。打开雅拉马喜点一下播放键即可。"
+        return false
+    }
+
+    private func resetStallTracking(for player: AVAudioPlayer) {
+        lastObservedTime = player.currentTime
+        progressStallCount = 0
+        recoveryCount = 0
+    }
+
+    /// 重新激活会话并把播放器从当前位置拉起来。
+    @discardableResult
+    private func restartPlayer(_ player: AVAudioPlayer) -> Bool {
+        guard prepareForBackgroundStart() else { return false }
+        player.pause()
+        player.enableRate = true
+        player.rate = rate
+        player.prepareToPlay()
+        player.volume = 0
+        guard player.play() else { return false }
+        fadeIn(player)
+        isPlaying = true
+        lastObservedTime = player.currentTime
+        progressStallCount = 0
+        return true
+    }
+
+    @discardableResult
+    private func recoverPlayback(_ player: AVAudioPlayer) -> Bool {
+        guard restartPlayer(player) else {
+            markPlaybackFailed("播放中断了，回到 App 点一下播放键继续。")
+            return false
+        }
+        if ticker == nil { startTicker() }
+        return true
+    }
+
+    private func markPlaybackFailed(_ message: String) {
+        isPlaying = false
+        lastError = message
+        stopTicker()
+        SleepTimer.shared.cancel()
+        updateNowPlaying()
+    }
+
+    /// 给 App Intent 用：确认进度真的在走，而不是 `play()` 返回了 true 就算数。
+    /// 后台被 Siri / 快捷指令唤醒时，先等一小段看进度是否推进；
+    /// 不推进就重新激活会话再试一次，仍不行就把状态退回并返回 false。
+    @discardableResult
+    func startPlaybackAndVerify() async -> Bool {
+        if !isPlaying {
+            guard resume() else { return false }
+        }
+        guard isPlaying, let player = self.player else { return false }
+
+        if player.isPlaying {
+            if await waitForProgress(of: player, timeout: 0.9) {
+                return true
+            }
+        }
+
+        let current = player.currentTime
+        if restartPlayer(player) {
+            player.currentTime = current
+            if await waitForProgress(of: player, timeout: 0.9) {
+                return true
+            }
+        }
+
+        markPlaybackFailed("后台启动后播放没有真正开始。打开雅拉马喜点一下播放键即可。")
+        return false
+    }
+
+    private func waitForProgress(of player: AVAudioPlayer, timeout: TimeInterval) async -> Bool {
+        let baseline = player.currentTime
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard isPlaying, let current = self.player, current.isPlaying else { return false }
+            if abs(current.currentTime - baseline) > 0.03 { return true }
+            if current.currentTime < baseline - 0.5 { return true } // 已自动切到下一集
+        }
         return false
     }
 
@@ -169,14 +262,15 @@ final class AudioEngine: NSObject, ObservableObject {
     }
 
     /// 不清空连播队列的底层播放，供歌单连播使用
-    private func playTrack(_ book: Audiobook, from position: Double? = nil) {
+    @discardableResult
+    private func playTrack(_ book: Audiobook, from position: Double? = nil) -> Bool {
         cancelPendingPause()
         lastError = nil
 
         let url = LibraryStore.shared.fileURL(for: book)
         guard FileManager.default.fileExists(atPath: url.path) else {
             lastError = "《\(book.title)》的音频文件不见了，重新导入一次就好。"
-            return
+            return false
         }
 
         let isSameBook = currentBook?.id == book.id
@@ -199,12 +293,11 @@ final class AudioEngine: NSObject, ObservableObject {
                 player = fresh
             } catch {
                 lastError = "《\(book.title)》播放失败：\(error.localizedDescription)"
-                return
+                return false
             }
         }
 
-        guard let player = self.player else { return }
-        activateSession()
+        guard let player = self.player else { return false }
 
         let start = position ?? AudioEngine.resumePosition(book: book, duration: player.duration)
         // position 可能是 0（「从头播放」）。旧写法 `if start > 0` 会把这个请求整个忽略，
@@ -217,12 +310,13 @@ final class AudioEngine: NSObject, ObservableObject {
         player.volume = 0
         player.enableRate = true
         player.rate = rate
-        guard startPlayback(player) else { return }
+        guard startPlayback(player) else { return false }
         isPlaying = true
 
         startTicker()
         updateNowPlaying()
         syncDurationIfNeeded(book: book, actual: player.duration)
+        return true
     }
 
     /// 导入后 / 想重头听：忽略历史进度，直接从片头之后开始（保留当前连播队列）
@@ -260,29 +354,29 @@ final class AudioEngine: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + AudioEngine.fadeDuration + 0.01, execute: work)
     }
 
-    func resume() {
+    @discardableResult
+    func resume() -> Bool {
         cancelPendingPause()
         guard let book = currentBook else {
             // 冷启动时用 playTrack 而不是 play()：play() 会 clearQueue()，
             // 把快捷指令唤起时刚恢复的播放列表清掉
             if let first = LibraryStore.shared.books.first {
-                playTrack(first)
+                return playTrack(first)
             } else {
                 lastError = "书库还没加载出来，稍等一下再点播放。"
+                return false
             }
-            return
         }
         guard let player = self.player else {
-            playTrack(book, from: book.lastPosition)
-            return
+            return playTrack(book, from: book.lastPosition)
         }
-        _ = prepareForBackgroundStart()
         player.enableRate = true
         player.rate = rate
-        guard startPlayback(player) else { return }
+        guard startPlayback(player) else { return false }
         isPlaying = true
         startTicker()
         updateNowPlaying()
+        return true
     }
 
     func toggle() {
@@ -538,20 +632,32 @@ final class AudioEngine: NSObject, ObservableObject {
             stallCount += 1
             if stallCount >= 3 {
                 stallCount = 0
-                _ = prepareForBackgroundStart()
-                player.enableRate = true
-                player.rate = rate
-                if player.play() {
-                    fadeIn(player)
-                } else {
-                    isPlaying = false
-                    stopTicker()
-                    lastError = "播放中断了，回到 App 点一下播放键继续。"
-                    return
-                }
+                if !recoverPlayback(player) { return }
             }
         } else {
             stallCount = 0
+        }
+
+        // 另一种假播放：player.isPlaying 是 true，但 currentTime 不动。
+        // 连续 4 个 tick（约 1 秒）位置不变就重拉；重试 2 次仍不动则退回停止状态。
+        if isPlaying {
+            if let last = lastObservedTime, abs(player.currentTime - last) < 0.02 {
+                progressStallCount += 1
+                if progressStallCount >= 4 {
+                    progressStallCount = 0
+                    if recoveryCount < 2 {
+                        recoveryCount += 1
+                        if !recoverPlayback(player) { return }
+                    } else {
+                        markPlaybackFailed("播放没有真正开始（进度不动）。回到 App 点一下播放键即可。")
+                        return
+                    }
+                }
+            } else {
+                lastObservedTime = player.currentTime
+                progressStallCount = 0
+                recoveryCount = 0
+            }
         }
 
         // 只喂给时钟对象，不碰 engine 自己的 @Published，列表不会跟着重算

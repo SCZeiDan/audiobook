@@ -8,7 +8,9 @@ import Foundation
 // MARK: - 播放 / 继续播放
 
 /// 不带任何参数：接着上次听到的位置继续播，连播顺序沿用上次的播放列表。
-struct PlayAudiobookIntent: AppIntent {
+/// 采纳 AudioPlaybackIntent：系统在后台运行这个 intent 时会保留音频播放上下文，
+/// 避免 Siri / 快捷指令结束后立刻把音频会话掐掉。
+struct PlayAudiobookIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "播放有声书"
     static var description = IntentDescription("接着上次听到的位置继续播放，连播顺序沿用上次的列表。")
     static var openAppWhenRun: Bool = false
@@ -16,20 +18,18 @@ struct PlayAudiobookIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         await MainActor.run {
             let engine = AudioEngine.shared
-            // 后台被拉起时先把音频会话配好，否则第一次 play() 可能直接被拒
-            engine.prepareForBackgroundStart()
             if engine.currentBook == nil {
                 engine.restoreLastSession()
             }
-            engine.resume()
         }
+        _ = await AudioEngine.shared.startPlaybackAndVerify()
         return .result()
     }
 }
 
 // MARK: - 暂停
 
-struct PausePlaybackIntent: AppIntent {
+struct PausePlaybackIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "暂停播放"
     static var description = IntentDescription("暂停当前正在播放的有声书。")
     static var openAppWhenRun: Bool = false
@@ -44,7 +44,7 @@ struct PausePlaybackIntent: AppIntent {
 
 // MARK: - 快进 / 后退
 
-struct SkipPlaybackIntent: AppIntent {
+struct SkipPlaybackIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "快进或后退"
     static var description = IntentDescription("按秒数向前或向后跳转，负数表示后退。")
     static var openAppWhenRun: Bool = false
@@ -67,7 +67,7 @@ struct SkipPlaybackIntent: AppIntent {
 
 // MARK: - 定时播放
 
-struct SetSleepTimerIntent: AppIntent {
+struct SetSleepTimerIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "设置定时播放"
     static var description = IntentDescription("指定分钟数后自动淡出停止播放，适合睡前听书。")
     static var openAppWhenRun: Bool = false
@@ -83,18 +83,22 @@ struct SetSleepTimerIntent: AppIntent {
         let value = max(1, minutes)
         await MainActor.run {
             let engine = AudioEngine.shared
-            engine.prepareForBackgroundStart()
-
-            // 「定时播放」语义上是边播边计时。这里如果本来就停着，
-            // 顺手把它播起来 —— 否则只挂了个倒计时、一点声音都没有，
-            // 看着就像定时器在空转。
-            if !engine.isPlaying {
-                if engine.currentBook == nil {
-                    engine.restoreLastSession()
-                }
-                engine.resume()
+            if engine.currentBook == nil {
+                engine.restoreLastSession()
             }
-            SleepTimer.shared.start(minutes: value)
+        }
+
+        // 「定时播放」语义上是边播边计时。只有确认进度真的走起来了才挂倒计时；
+        // 起播失败就不留一个空转的定时器。
+        let started = await AudioEngine.shared.startPlaybackAndVerify()
+        if started {
+            await MainActor.run {
+                SleepTimer.shared.start(minutes: value)
+            }
+        } else {
+            await MainActor.run {
+                SleepTimer.shared.cancel()
+            }
         }
         return .result()
     }
